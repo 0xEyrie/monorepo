@@ -1,7 +1,221 @@
 //! Custom final-order validation, bounded contexts, and partial-history replay.
 
 use super::*;
-use crate::multimmit::marshal::{Ordering as FinalOrdering, OrderingContext};
+use crate::multimmit::marshal::{
+    NoOrderingData, Ordering as FinalOrdering, OrderingContext, OrderingData,
+};
+use bytes::Bytes;
+
+#[derive(Clone, Copy, Default)]
+struct BodyDigestData {
+    empty: bool,
+}
+
+impl OrderingData<TestBody> for BodyDigestData {
+    fn extract(&self, body: &TestBody) -> Bytes {
+        if self.empty {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(body.digest().as_ref())
+        }
+    }
+}
+
+struct DataOrder {
+    expected: BTreeMap<BlockRef<Sha256Digest>, Bytes>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl FinalOrdering<Sha256Digest> for DataOrder {
+    fn order(&self, context: &OrderingContext<Sha256Digest>) -> Vec<BlockRef<Sha256Digest>> {
+        for reference in context.prefixes().iter().flatten() {
+            assert_eq!(context.data(reference), self.expected.get(reference));
+        }
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        context.prefixes().iter().rev().flatten().copied().collect()
+    }
+}
+
+#[rstest]
+#[case::fresh(false, 0, None, false)]
+#[case::different_fetch_timing(true, 0, Some(1), false)]
+#[case::partial_replay(true, 1, Some(1), false)]
+#[case::fully_published(true, 3, None, false)]
+#[case::fixed_empty_report(false, 0, None, true)]
+fn body_data_is_frozen_for_all_inputs_before_ordering(
+    #[case] delayed: bool,
+    #[case] published: usize,
+    #[case] range_limit: Option<usize>,
+    #[case] empty: bool,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = committee(179, 2, PathLimits::new(2, 1).unwrap());
+        let epoch = committee.config.epoch();
+        let bases = vec![base(0, 0), base(1, 0)];
+        let blocks = vec![
+            branch(epoch, bases[0], 1, b"left fixed report"),
+            branch(epoch, bases[1], 2, b"right fixed report"),
+        ];
+        let expected = [
+            blocks[1][0].reference(),
+            blocks[1][1].reference(),
+            blocks[0][0].reference(),
+        ];
+        let extractor = BodyDigestData { empty };
+        let reports = blocks
+            .iter()
+            .flatten()
+            .map(|block| (block.reference(), extractor.extract(block.body())))
+            .collect();
+        let mut emitted = bases.clone();
+        for reference in &expected[..published] {
+            emitted[reference.chain().index()] = *reference;
+        }
+        let parent = digest(b"body data history", 0);
+        let record =
+            Arc::new(TipRecord::at_tips(parent, vec![tip(&blocks[0]), tip(&blocks[1])]).unwrap());
+        let mut actor = actor(
+            &context,
+            checkpoint(epoch, parent, bases, emitted),
+            blocks,
+            committee.codec(),
+            1,
+        )
+        .await;
+        actor.fetcher.fetch_delay_by_height = delayed;
+        actor.fetcher.range_limit = range_limit;
+        let calls = Arc::new(AtomicUsize::new(0));
+        actor.ordering = Some(crate::multimmit::marshal::ordering::policy(
+            DataOrder {
+                expected: reports,
+                calls: Arc::clone(&calls),
+            },
+            (),
+        ));
+        actor.ordering_data = crate::multimmit::marshal::ordering::data(extractor);
+        commit_opening(
+            &mut actor,
+            HistoryLink {
+                commitment: record.commitment::<Sha256>(),
+                record,
+            },
+        )
+        .await;
+        assert_eq!(actor.catalog.outputs, expected[published..]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(actor.fetcher.block_calls.load(Ordering::Relaxed), 3);
+    });
+}
+
+#[rstest]
+#[case::missing_body(true)]
+#[case::oversized_extraction(false)]
+fn invalid_input_cannot_run_ordering_with_partial_data(#[case] missing: bool) {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = committee(180, 1, PathLimits::new(2, 1).unwrap());
+        let epoch = committee.config.epoch();
+        let parent = digest(b"missing body data", 0);
+        let bases = vec![base(0, 0)];
+        let blocks = vec![chain(epoch, bases[0], 1)];
+        let record = Arc::new(TipRecord::at_tips(parent, vec![tip(&blocks[0])]).unwrap());
+        let mut actor = actor(
+            &context,
+            checkpoint(epoch, parent, bases.clone(), bases),
+            blocks.clone(),
+            committee.codec(),
+            1,
+        )
+        .await;
+        actor
+            .catalog
+            .blocks
+            .lock()
+            .insert(blocks[0][0].reference(), Arc::clone(&blocks[0][0]));
+        if missing {
+            actor.fetcher.blocks = Arc::new(vec![Vec::new()]);
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        actor.ordering = Some(crate::multimmit::marshal::ordering::policy(
+            DataOrder {
+                expected: BTreeMap::new(),
+                calls: Arc::clone(&calls),
+            },
+            (),
+        ));
+        struct OversizedData;
+        impl OrderingData<TestBody> for OversizedData {
+            fn extract(&self, _: &TestBody) -> Bytes {
+                Bytes::from(vec![0; 1024])
+            }
+        }
+        actor.ordering_data = if missing {
+            crate::multimmit::marshal::ordering::data(BodyDigestData::default())
+        } else {
+            crate::multimmit::marshal::ordering::data(OversizedData)
+        };
+        let mut batch = PublicationBatch::new(1, 0);
+        assert!(
+            actor
+                .open(
+                    HistoryLink {
+                        commitment: record.commitment::<Sha256>(),
+                        record
+                    },
+                    &mut batch
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(actor.catalog.outputs.is_empty());
+        assert!(batch.outputs.is_empty());
+    });
+}
+
+#[test]
+fn no_ordering_data_does_not_fetch_bodies_already_in_custody() {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = committee(181, 1, PathLimits::new(2, 1).unwrap());
+        let epoch = committee.config.epoch();
+        let bases = vec![base(0, 0)];
+        let blocks = vec![chain(epoch, bases[0], 1)];
+        let parent = digest(b"no body data", 0);
+        let record = Arc::new(TipRecord::at_tips(parent, vec![tip(&blocks[0])]).unwrap());
+        let reference = blocks[0][0].reference();
+        let mut actor = actor(
+            &context,
+            checkpoint(epoch, parent, bases.clone(), bases),
+            blocks.clone(),
+            committee.codec(),
+            1,
+        )
+        .await;
+        actor
+            .catalog
+            .blocks
+            .lock()
+            .insert(reference, Arc::clone(&blocks[0][0]));
+        actor.fetcher.blocks = Arc::new(vec![Vec::new()]);
+        actor.ordering = Some(crate::multimmit::marshal::ordering::policy(
+            DataOrder {
+                expected: BTreeMap::new(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            (),
+        ));
+        actor.ordering_data = crate::multimmit::marshal::ordering::data(NoOrderingData);
+        commit_opening(
+            &mut actor,
+            HistoryLink {
+                commitment: record.commitment::<Sha256>(),
+                record,
+            },
+        )
+        .await;
+        assert_eq!(actor.catalog.outputs, vec![reference]);
+        assert_eq!(actor.fetcher.block_calls.load(Ordering::Relaxed), 0);
+    });
+}
 
 #[derive(Clone, Copy)]
 enum Merge {
@@ -222,9 +436,15 @@ fn receives_the_same_certified_prefixes_after_partial_publication(#[case] publis
 }
 
 #[rstest]
-#[case::child_first(Merge::ChildFirst, false)]
-#[case::changed_published_prefix(Merge::LaneMajor, true)]
-fn invalid_order_cannot_publish_any_new_output(#[case] merge: Merge, #[case] partial: bool) {
+#[case::child_first(Merge::ChildFirst, false, false)]
+#[case::changed_published_prefix(Merge::LaneMajor, true, false)]
+#[case::body_data_child_first(Merge::ChildFirst, false, true)]
+#[case::body_data_changed_published_prefix(Merge::LaneMajor, true, true)]
+fn invalid_order_cannot_publish_any_new_output(
+    #[case] merge: Merge,
+    #[case] partial: bool,
+    #[case] data: bool,
+) {
     deterministic::Runner::default().start(|context| async move {
         let committee = committee(171, 2, PathLimits::new(2, 1).unwrap());
         let epoch = committee.config.epoch();
@@ -254,6 +474,10 @@ fn invalid_order_cannot_publish_any_new_output(#[case] merge: Merge, #[case] par
             },
             (),
         ));
+        if data {
+            actor.ordering_data =
+                crate::multimmit::marshal::ordering::data(BodyDigestData::default());
+        }
         let mut batch = PublicationBatch::new(1, 0);
         assert!(
             actor

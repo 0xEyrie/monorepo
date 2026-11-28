@@ -316,9 +316,10 @@ fn floor_installation_rejects_a_valid_frontier_rewind() {
 }
 
 #[rstest]
-#[case::history(true)]
-#[case::headers(false)]
-fn floor_install_stops_a_pass_waiting_on_peers(#[case] history: bool) {
+#[case::history(true, false)]
+#[case::headers(false, false)]
+#[case::ordering_body(false, true)]
+fn floor_install_stops_a_pass_waiting_on_peers(#[case] history: bool, #[case] body: bool) {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee(66, 1, PathLimits::new(1, 1).unwrap());
         let epoch = committee.config.epoch();
@@ -333,12 +334,27 @@ fn floor_install_stops_a_pass_waiting_on_peers(#[case] history: bool) {
         let proof = lqc_with_history(&committee, 2, commitment, tip(&blocks[0]));
         let mut actor = actor(&context, current, blocks, committee.codec(), 8).await;
         actor.fetcher.histories = vec![(commitment, record)];
+        if body {
+            struct EmptyData;
+            impl crate::multimmit::marshal::OrderingData<TestBody> for EmptyData {
+                fn extract(&self, _: &TestBody) -> bytes::Bytes {
+                    bytes::Bytes::new()
+                }
+            }
+            actor.ordering = Some(crate::multimmit::marshal::ordering::policy(
+                NoFloorOrdering,
+                (),
+            ));
+            actor.ordering_data = crate::multimmit::marshal::ordering::data(EmptyData);
+        }
 
         // Peers never answer, as when they pruned what the pass needs.
         let (started, blocked) = oneshot::channel();
         let (_release, response) = oneshot::channel();
         let gate = if history {
             &actor.fetcher.history_gate
+        } else if body {
+            &actor.fetcher.body_gate
         } else {
             &actor.fetcher.header_gate
         };

@@ -10,7 +10,7 @@
 
 use super::{
     actors::synchronizer,
-    ordering::{self, Ordering},
+    ordering::{self, Ordering, OrderingData},
     types::{Families, Floor},
 };
 use crate::{
@@ -355,6 +355,7 @@ pub struct Config<T: Translator, V: Variant, B: Codec + Digestible> {
     /// Archive buffers, page cache, section sizing, and translator.
     pub archive: ArchiveConfig<T>,
     pub(crate) ordering: ordering::Policy<B::Digest>,
+    pub(crate) ordering_data: ordering::Data<B>,
 }
 
 impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
@@ -378,6 +379,7 @@ impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
             body_codec_config,
             archive,
             ordering: None,
+            ordering_data: None,
         }
     }
 
@@ -394,6 +396,17 @@ impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
         E::Cfg: Send + Sync + 'static,
     {
         self.ordering = Some(ordering::policy(ordering, codec));
+        self
+    }
+
+    /// Supplies fixed body-derived input to the configured ordering policy.
+    ///
+    /// Marshal obtains every exact body in an immutable native ordering context before calling
+    /// the synchronous policy. Missing bodies remain pending; local execution reports are never
+    /// consulted. [`super::NoOrderingData`] disables preparation. This does not change native
+    /// cut membership, finality, or the existing ordering-context boundaries.
+    pub fn with_ordering_data(mut self, data: impl OrderingData<B>) -> Self {
+        self.ordering_data = ordering::data(data);
         self
     }
 

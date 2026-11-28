@@ -4,13 +4,46 @@ use crate::{multimmit::types::BlockRef, types::Epoch};
 use bytes::Bytes;
 use commonware_codec::{Codec, Decode as _, Error as CodecError};
 use commonware_cryptography::Digest;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Maximum number of blocks in one immutable ordering context.
 ///
 /// Larger history ranges are split into consecutive contexts of this size. The split is
 /// independent of storage, delivery, and acknowledgement batch sizes.
 pub const MAX_ORDERING_BLOCKS: usize = 1024;
+
+/// Derives immutable ordering input from an already committed application body.
+///
+/// Extraction must be bounded, synchronous and deterministic, without I/O, execution or local
+/// state. Return compact owned metadata, no larger than its encoded block, and account for any
+/// larger backing allocation retained by a slice. Use the same extractor throughout an epoch
+/// and storage namespace. Custody authenticates these bytes' source, not their execution claims.
+pub trait OrderingData<B>: Send + Sync + 'static {
+    /// Whether Marshal must materialize bodies before invoking the ordering policy.
+    const ENABLED: bool = true;
+
+    /// Returns the body's fixed ordering input; an empty value is still present input.
+    fn extract(&self, body: &B) -> Bytes;
+}
+
+/// Disables ordering-data preparation without adding any body read or custody wait.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoOrderingData;
+
+impl<B> OrderingData<B> for NoOrderingData {
+    const ENABLED: bool = false;
+
+    fn extract(&self, _: &B) -> Bytes {
+        Bytes::new()
+    }
+}
+
+pub(crate) type Extractor<B> = Arc<dyn Fn(&B) -> Bytes + Send + Sync>;
+pub(crate) type Data<B> = Option<Extractor<B>>;
+
+pub(crate) fn data<B, P: OrderingData<B>>(extractor: P) -> Data<B> {
+    P::ENABLED.then(|| Arc::new(move |body: &B| extractor.extract(body)) as Arc<_>)
+}
 
 /// Producer-chain inputs and typed policy data shared by local and canonical ordering.
 ///
@@ -24,6 +57,7 @@ pub struct OrderingContext<D: Digest, T = [u8; 0]> {
     base: Option<Arc<[BlockRef<D>]>>,
     prefixes: Arc<[Vec<BlockRef<D>>]>,
     proposal_extension: Option<T>,
+    data: Arc<BTreeMap<BlockRef<D>, Bytes>>,
 }
 
 impl<D: Digest> OrderingContext<D> {
@@ -39,6 +73,7 @@ impl<D: Digest> OrderingContext<D> {
             base: Some(base.into()),
             prefixes: prefixes.into(),
             proposal_extension: None,
+            data: Arc::default(),
         }
     }
 }
@@ -48,8 +83,29 @@ impl<D: Digest, T> OrderingContext<D, T> {
     ///
     /// Only nonempty prefixes are retained, in ascending chain-ID order. Callers bound the input
     /// size and supply any already-validated typed policy data. No codec or consensus I/O runs.
-    pub fn speculative(mut blocks: Vec<BlockRef<D>>, extension: Option<T>) -> Self {
+    pub fn speculative(blocks: Vec<BlockRef<D>>, extension: Option<T>) -> Self {
+        Self::speculative_with_data(blocks, extension, BTreeMap::new())
+    }
+
+    /// Groups local inputs with fixed body-derived metadata, without authenticating either.
+    ///
+    /// Callers bound the inputs and derive data using the epoch's configured extractor. Entries
+    /// outside `blocks` are discarded. Missing local data can change a speculative order and
+    /// grants no canonical authority.
+    pub fn speculative_with_data(
+        mut blocks: Vec<BlockRef<D>>,
+        extension: Option<T>,
+        mut data: BTreeMap<BlockRef<D>, Bytes>,
+    ) -> Self {
         blocks.sort_by_key(|reference| (reference.chain(), reference.height(), reference.digest()));
+        data.retain(|reference, _| {
+            blocks
+                .binary_search_by_key(
+                    &(reference.chain(), reference.height(), reference.digest()),
+                    |reference| (reference.chain(), reference.height(), reference.digest()),
+                )
+                .is_ok()
+        });
         let mut prefixes: Vec<Vec<BlockRef<D>>> = Vec::new();
         for reference in blocks {
             if prefixes
@@ -69,6 +125,7 @@ impl<D: Digest, T> OrderingContext<D, T> {
             base: None,
             prefixes: prefixes.into(),
             proposal_extension: extension,
+            data: Arc::new(data),
         }
     }
 
@@ -84,7 +141,21 @@ impl<D: Digest, T> OrderingContext<D, T> {
             base: self.base.as_ref().map(Arc::clone),
             prefixes: Arc::clone(&self.prefixes),
             proposal_extension: extension,
+            data: Arc::clone(&self.data),
         }
+    }
+
+    pub(crate) fn with_data(mut self, data: BTreeMap<BlockRef<D>, Bytes>) -> Self {
+        self.data = Arc::new(data);
+        self
+    }
+
+    /// Returns the immutable body-derived input for this exact block reference.
+    ///
+    /// Canonical contexts contain every input's extracted data when an extractor is installed,
+    /// including blocks suppressed during replay. An empty value differs from absent data.
+    pub fn data(&self, reference: &BlockRef<D>) -> Option<&Bytes> {
+        self.data.get(reference)
     }
 
     /// Returns the supplied typed policy data.
@@ -238,6 +309,32 @@ mod tests {
             Height::new(height),
             Sha256::hash(&[&[chain as u8, height as u8]]),
         )
+    }
+
+    #[rstest]
+    #[case::empty_report(Bytes::new())]
+    #[case::report(Bytes::from_static(b"fixed report"))]
+    fn body_data_is_exactly_keyed_and_survives_typed_extension_projection(#[case] report: Bytes) {
+        let reference = block(0, 1);
+        let substituted = BlockRef::new(
+            reference.chain(),
+            reference.height(),
+            Sha256::hash(&[b"fork"]),
+        );
+        let context = OrderingContext::speculative_with_data(
+            vec![reference],
+            Some(true),
+            std::collections::BTreeMap::from([
+                (reference, report.clone()),
+                (substituted, Bytes::from_static(b"outside input")),
+            ]),
+        );
+        assert_eq!(context.data(&reference), Some(&report));
+        assert_eq!(context.data(&block(0, 2)), None);
+        assert_eq!(context.data(&substituted), None);
+        let projected = context.with_proposal_extension(Some(false));
+        assert_eq!(projected.data(&reference), Some(&report));
+        assert_eq!(projected.history(), None);
     }
 
     #[rstest]

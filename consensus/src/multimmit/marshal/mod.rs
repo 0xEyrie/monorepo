@@ -39,6 +39,13 @@
 //! Local pools can reuse that same implementation through [`OrderingContext::speculative`].
 //! Those contexts have no authenticated epoch, history or base and grant no finality authority.
 //!
+//! [`Config::with_ordering_data`] optionally installs a pure [`OrderingData`] extractor. Marshal
+//! reads the already committed bodies of every input, including replayed outputs, and freezes
+//! their exact-reference metadata before calling the policy. Body I/O remains bounded and keeps
+//! the synchronizer inbox live; the synchronous ordering hook performs no I/O or execution.
+//! [`NoOrderingData`] preserves the ordinary path without adding body reads. This mechanism
+//! adds no report collection after finality and does not change native context boundaries.
+//!
 //! # Actors
 //!
 //! ```text
@@ -105,7 +112,7 @@ pub use config::{
 };
 pub use mailbox::Mailbox;
 pub use open::OpenError;
-pub use ordering::{Ordering, OrderingContext};
+pub use ordering::{MAX_ORDERING_BLOCKS, NoOrderingData, Ordering, OrderingContext, OrderingData};
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) use protocol::fuzz;
 pub use relay::Relay;

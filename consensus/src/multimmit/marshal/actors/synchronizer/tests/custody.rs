@@ -390,6 +390,7 @@ fn filled_window(
     let mut window = CustodyWindow::new(
         epoch,
         WindowBounds {
+            require_bodies: false,
             capacity: blocks.len(),
             batch,
             max_fetch,

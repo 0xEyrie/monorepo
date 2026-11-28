@@ -391,6 +391,7 @@ async fn recover(
             },
             codec,
             ordering: None,
+            ordering_data: None,
             mailbox_size: NonZeroUsize::MIN,
             header_cache_capacity: NonZeroUsize::new(16 * 1024).unwrap(),
             backfill_concurrency: NonZeroUsize::new(backfill_concurrency).unwrap(),

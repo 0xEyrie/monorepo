@@ -497,11 +497,26 @@ async fn get_buffered(
 }
 
 #[derive(Clone, Copy)]
-struct ReverseLanePrefixes;
+struct ReverseLanePrefixes {
+    data: bool,
+}
 
 impl super::Ordering<Sha256Digest> for ReverseLanePrefixes {
     fn order(&self, context: &super::OrderingContext<Sha256Digest>) -> Vec<BlockRef<Sha256Digest>> {
+        if self.data {
+            for reference in context.prefixes().iter().flatten() {
+                assert_eq!(context.data(reference).map(bytes::Bytes::len), Some(32));
+            }
+        }
         context.prefixes().iter().rev().flatten().copied().collect()
+    }
+}
+
+struct BodyDigestData;
+
+impl super::OrderingData<TestBody> for BodyDigestData {
+    fn extract(&self, body: &TestBody) -> bytes::Bytes {
+        bytes::Bytes::copy_from_slice(body.digest().as_ref())
     }
 }
 
@@ -515,6 +530,7 @@ struct Harness {
     seed: u64,
     archive_modes: [ArchiveMode; 3],
     custom_ordering: bool,
+    ordering_data: bool,
     catalog_mailbox_size: NonZeroUsize,
     max_commit_outputs: NonZeroUsize,
     max_hot_block_bytes: NonZeroUsize,
@@ -552,6 +568,7 @@ impl Harness {
             seed,
             archive_modes,
             custom_ordering: false,
+            ordering_data: false,
             catalog_mailbox_size: NZUsize!(64),
             max_commit_outputs: NZUsize!(8),
             max_hot_block_bytes: NZUsize!(512 * 1024 * 1024),
@@ -594,8 +611,18 @@ impl Harness {
             history: self.archive_modes[1],
             blocks: self.archive_modes[2],
         });
-        if self.custom_ordering {
-            config.with_ordering(ReverseLanePrefixes, ())
+        let config = if self.custom_ordering {
+            config.with_ordering(
+                ReverseLanePrefixes {
+                    data: self.ordering_data,
+                },
+                (),
+            )
+        } else {
+            config
+        };
+        if self.ordering_data {
+            config.with_ordering_data(BodyDigestData)
         } else {
             config
         }
@@ -1052,16 +1079,22 @@ enum FloorSource {
 }
 
 #[rstest]
-#[case::history_catchup(None)]
-#[case::history_floor(Some(FloorSource::History))]
-#[case::sweep_floor(Some(FloorSource::Sweep))]
-#[case::startup_sweep_floor(Some(FloorSource::Startup))]
+#[case::history_catchup(None, false)]
+#[case::history_floor(Some(FloorSource::History), false)]
+#[case::sweep_floor(Some(FloorSource::Sweep), false)]
+#[case::startup_sweep_floor(Some(FloorSource::Startup), false)]
+#[case::body_data_history_catchup(None, true)]
+#[case::body_data_history_floor(Some(FloorSource::History), true)]
+#[case::body_data_sweep_floor(Some(FloorSource::Sweep), true)]
+#[case::body_data_startup_sweep_floor(Some(FloorSource::Startup), true)]
 fn custom_ordering_replays_one_authenticated_history_range(
     #[case] import_floor: Option<FloorSource>,
+    #[case] data: bool,
 ) {
     runner(140).start(|context| async move {
         let mut harness = Harness::new(context, 140, [false, true]).await;
         harness.custom_ordering = true;
+        harness.ordering_data = data;
         harness.max_commit_outputs = NZUsize!(1);
         harness.start(0).await;
         let first = certify(

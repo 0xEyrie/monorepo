@@ -24,6 +24,7 @@ use crate::{
     },
     types::Epoch,
 };
+use bytes::Bytes;
 use commonware_cryptography::{Digest, Hasher, bls12381::primitives::variant::Variant};
 use commonware_macros::select;
 use commonware_utils::futures::Pool;
@@ -109,6 +110,8 @@ pub(super) struct WindowBounds {
     pub max_fetch: usize,
     /// Maximum number of peer fetches in flight.
     pub max_fetches: usize,
+    /// Materialize even locally custodied bodies before treating inputs as ready.
+    pub require_bodies: bool,
 }
 
 /// A window of planned outputs whose custody is resolved out of order but emitted in order.
@@ -309,7 +312,7 @@ impl<H: Hasher, B: Body<H>> CustodyWindow<H, B> {
         for (offset, custody) in custody.into_iter().enumerate() {
             let sequence = start.checked_add(offset).ok_or(Error::OutputExhausted)?;
             let reference = self.output_mut(sequence)?.reference;
-            if let Some(custody) = custody {
+            if let Some(custody) = custody.filter(|_| !self.bounds.require_bodies) {
                 if let Some(run) = runs.remove(&reference.chain()) {
                     self.missing.push_back(run);
                 }
@@ -480,6 +483,11 @@ where
                 if staged.is_empty() {
                     break;
                 }
+                let mut prepared = if let Some(extractor) = self.ordering_data.clone() {
+                    Some(self.prepare_ordering_data(&staged, extractor).await?)
+                } else {
+                    None
+                };
                 let mut prefixes = vec![Vec::new(); cursor.len()];
                 let mut slots = vec![Vec::new(); cursor.len()];
                 for next in staged {
@@ -488,6 +496,11 @@ where
                     slots[chain].push(next.slot);
                 }
                 let context = OrderingContext::new(self.epoch, history, cursor.clone(), prefixes);
+                let context = if let Some(prepared) = &mut prepared {
+                    context.with_data(std::mem::take(&mut prepared.data))
+                } else {
+                    context
+                };
                 let context = context.with_proposal_extension(extension.cloned());
                 let ordered = policy(&context)?;
                 ordering::validate(&context, &ordered)?;
@@ -516,6 +529,17 @@ where
                         cursor[chain] = *last;
                     }
                 }
+                if let Some(mut prepared) = prepared {
+                    self.metrics.planned_outputs.inc_by(planned.len() as u64);
+                    for next in planned {
+                        let custody = prepared
+                            .custody
+                            .remove(&next.reference)
+                            .ok_or(Error::Invalid("ordering input lacks prepared custody"))?;
+                        self.emit_output(next.slot, custody, None, batch).await?;
+                    }
+                    continue;
+                }
                 Some(planned)
             } else {
                 None
@@ -527,6 +551,7 @@ where
                     batch: self.bounds.custody_batch_outputs,
                     max_fetch: self.bounds.max_fetch_blocks,
                     max_fetches: self.bounds.backfill_concurrency,
+                    require_bodies: false,
                 },
             );
             self.metrics.windows.inc();
@@ -546,19 +571,7 @@ where
                     }
                 }
                 self.metrics.planned_outputs.inc_by(planned);
-                window.schedule_lookups(|references| {
-                    let lookup = self.catalog.wait_for_custody(references);
-                    async move { lookup.await.map_err(Error::from) }
-                })?;
-                window.schedule_fetches(|references| {
-                    let mut fetcher = self.fetcher.clone();
-                    async move {
-                        fetcher
-                            .blocks(FetchReason::FinalizedBody, references)
-                            .await
-                            .map_err(Error::from)
-                    }
-                });
+                self.schedule_custody(&mut window)?;
 
                 let mut emitted_any = false;
                 while let Some(ready) = window.pop_ready() {
@@ -581,30 +594,7 @@ where
                 self.metrics
                     .pressure(window.lookups(), window.fetches(), window.ready());
 
-                select! {
-                    completion = window.next_completion() => match completion {
-                        Completion::Lookup(lookup) => {
-                            let local = window.on_lookup(lookup)?;
-                            self.metrics
-                                .local_outputs
-                                .inc_by(u64::try_from(local).unwrap_or(u64::MAX));
-                        }
-                        Completion::Fetch(fetch) => {
-                            let fetched = window.on_fetch(fetch)?;
-                            self.metrics
-                                .fetched_outputs
-                                .inc_by(u64::try_from(fetched).unwrap_or(u64::MAX));
-                        }
-                    },
-                    absorbed = self.inbox.absorb() => {
-                        if let Some(absorbed) = absorbed? {
-                            self.apply(absorbed);
-                        }
-                        if self.inbox.preempted() {
-                            return Err(Error::Preempted);
-                        }
-                    },
-                }
+                self.complete_custody(&mut window).await?;
             }
             self.metrics.pressure(0, 0, 0);
             if policy.is_none() {
@@ -617,6 +607,111 @@ where
                     "staged producer block is outside the ordering stream",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Freezes body-derived input for the entire context before the synchronous policy runs.
+    /// Published replay inputs remain present; only the subsequent output step suppresses them.
+    async fn prepare_ordering_data(
+        &mut self,
+        inputs: &[StagedSlot<H::Digest>],
+        extractor: ordering::Extractor<B>,
+    ) -> Result<PreparedOrdering<H::Digest>, Error> {
+        let mut inputs = inputs.iter();
+        let mut window = CustodyWindow::new(
+            self.epoch,
+            WindowBounds {
+                capacity: self.bounds.custody_window_outputs,
+                batch: self.bounds.custody_batch_outputs,
+                max_fetch: self.bounds.max_fetch_blocks,
+                max_fetches: self.bounds.backfill_concurrency,
+                require_bodies: true,
+            },
+        );
+        let mut prepared = PreparedOrdering {
+            data: BTreeMap::new(),
+            custody: BTreeMap::new(),
+        };
+        loop {
+            while window.has_room() {
+                match inputs.next() {
+                    Some(input) => window.push(input.slot, input.reference)?,
+                    None => window.finish(),
+                }
+            }
+            self.schedule_custody(&mut window)?;
+            let mut resolved = false;
+            while let Some(ready) = window.pop_ready() {
+                let reference = ready.custody.reference();
+                let block = ready
+                    .block
+                    .ok_or(Error::Invalid("ordering input body is missing"))?;
+                if !describes::<H>(&ready.custody, block.reference(), self.epoch) {
+                    return Err(Error::Invalid("ordering input body has different custody"));
+                }
+                let data = extractor(block.body());
+                if u64::try_from(data.len())
+                    .ok()
+                    .is_none_or(|size| size > ready.custody.meta().encoded_len())
+                {
+                    return Err(Error::Invalid("ordering data exceeds its encoded block"));
+                }
+                prepared.data.insert(reference, data);
+                prepared.custody.insert(reference, ready.custody);
+                resolved = true;
+            }
+            if window.is_done() {
+                break;
+            }
+            if resolved {
+                continue;
+            }
+            if window.is_stalled() {
+                return Err(Error::Invalid("ordering input custody is missing"));
+            }
+            self.complete_custody(&mut window).await?;
+        }
+        Ok(prepared)
+    }
+
+    fn schedule_custody(&self, window: &mut CustodyWindow<H, B>) -> Result<(), Error> {
+        window.schedule_lookups(|references| {
+            let lookup = self.catalog.wait_for_custody(references);
+            async move { lookup.await.map_err(Error::from) }
+        })?;
+        window.schedule_fetches(|references| {
+            let mut fetcher = self.fetcher.clone();
+            async move {
+                fetcher
+                    .blocks(FetchReason::FinalizedBody, references)
+                    .await
+                    .map_err(Error::from)
+            }
+        });
+        Ok(())
+    }
+
+    async fn complete_custody(&mut self, window: &mut CustodyWindow<H, B>) -> Result<(), Error> {
+        select! {
+            completion = window.next_completion() => match completion {
+                Completion::Lookup(lookup) => {
+                    let local = window.on_lookup(lookup)?;
+                    self.metrics.local_outputs.inc_by(u64::try_from(local).unwrap_or(u64::MAX));
+                }
+                Completion::Fetch(fetch) => {
+                    let fetched = window.on_fetch(fetch)?;
+                    self.metrics.fetched_outputs.inc_by(u64::try_from(fetched).unwrap_or(u64::MAX));
+                }
+            },
+            absorbed = self.inbox.absorb() => {
+                if let Some(absorbed) = absorbed? {
+                    self.apply(absorbed);
+                }
+                if self.inbox.preempted() {
+                    return Err(Error::Preempted);
+                }
+            },
         }
         Ok(())
     }
@@ -656,4 +751,10 @@ where
 struct StagedSlot<D: Digest> {
     slot: Slot<D>,
     reference: BlockRef<D>,
+}
+
+/// Fixed input bytes and durable custody for one complete native ordering context.
+struct PreparedOrdering<D: Digest> {
+    data: BTreeMap<BlockRef<D>, Bytes>,
+    custody: BTreeMap<BlockRef<D>, CustodyRef<D>>,
 }

@@ -39,7 +39,7 @@ use super::{
     config::{ActorBounds, Capacities, Config, Limits},
     mailbox::Mailbox,
     open::{self, OpenError, Opened},
-    ordering::Policy,
+    ordering::{Data, Policy},
     relay::{Relay, Staged},
     storage::scratch::{BlockScratch, HistoryScratch},
     types::{LqcVerifier, Update},
@@ -89,6 +89,7 @@ where
     limits: Limits,
     codec: CodecConfig,
     ordering: Policy<H::Digest>,
+    ordering_data: Data<B>,
     bounds: ActorBounds,
 }
 
@@ -181,6 +182,7 @@ where
             limits: config.limits,
             codec: config.codec_config,
             ordering: config.ordering,
+            ordering_data: config.ordering_data,
             bounds,
         },
         bridge,
@@ -259,6 +261,7 @@ where
                 verifier,
                 codec: self.codec,
                 ordering: self.ordering,
+                ordering_data: self.ordering_data,
                 mailbox_size: self.bounds.synchronizer_mailbox,
                 header_cache_capacity: self.capacities.header_cache_capacity,
                 backfill_concurrency: self.bounds.synchronizer_fetches,
