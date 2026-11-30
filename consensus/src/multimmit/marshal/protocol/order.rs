@@ -8,6 +8,7 @@ use crate::{
     types::Height,
 };
 use commonware_cryptography::{Digest, Hasher, bls12381::primitives::variant::Variant};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// A malformed or non-monotone ordering input.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -404,6 +405,75 @@ impl<D: Digest> Iterator for SlotStream<D> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.passes.next(&self.target)
+    }
+}
+
+/// A bounded-memory global (absolute height, chain) merge of a complete history range.
+pub(crate) struct GlobalSlots<D: Digest> {
+    target: Vec<BlockRef<D>>,
+    ready: BinaryHeap<Reverse<(u64, usize)>>,
+}
+
+impl<D: Digest> GlobalSlots<D> {
+    pub(crate) fn new(base: &[BlockRef<D>], target: &[BlockRef<D>]) -> Result<Self, Error> {
+        validate_monotone(base, target)?;
+        let ready = base
+            .iter()
+            .zip(target)
+            .enumerate()
+            .filter(|(_, (base, tip))| base.height() < tip.height())
+            .map(|(chain, (base, _))| Reverse((base.height().get() + 1, chain)))
+            .collect();
+        Ok(Self {
+            target: target.to_vec(),
+            ready,
+        })
+    }
+
+    /// Checks the published prefix without enumerating an arbitrarily large range.
+    pub(crate) fn preserves_prefix(
+        base: &[BlockRef<D>],
+        target: &[BlockRef<D>],
+        emitted: &[BlockRef<D>],
+    ) -> bool {
+        if base.len() != target.len() || base.len() != emitted.len() {
+            return false;
+        }
+        let mut last_published = None;
+        let mut first_new = None;
+        for (chain, ((base, tip), emitted)) in base.iter().zip(target).zip(emitted).enumerate() {
+            let published = emitted.height().min(tip.height());
+            if published > base.height() {
+                let coordinate = (published, chain);
+                last_published =
+                    Some(last_published.map_or(coordinate, |last| coordinate.max(last)));
+            }
+            let floor = base.height().max(emitted.height());
+            if floor < tip.height() {
+                let coordinate = (Height::new(floor.get() + 1), chain);
+                first_new = Some(first_new.map_or(coordinate, |first| coordinate.min(first)));
+            }
+        }
+        match (last_published, first_new) {
+            (Some(last), Some(first)) => last < first,
+            _ => true,
+        }
+    }
+}
+
+impl<D: Digest> Iterator for GlobalSlots<D> {
+    type Item = Slot<D>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Reverse((height, chain)) = self.ready.pop()?;
+        let tip = self.target[chain];
+        if height < tip.height().get() {
+            self.ready.push(Reverse((height + 1, chain)));
+        }
+        Some(Slot {
+            tip,
+            height: Height::new(height),
+        })
     }
 }
 

@@ -33,6 +33,11 @@
 //! retained error. A new runtime instance starts without the error record and
 //! still requires normal storage recovery.
 //!
+//! With the `test-utils` feature, `Config::with_memory_storage()` runs Tokio TCP
+//! and timers with fresh, process-local blob storage. Sync and reopen work within
+//! the run. Starting another runner creates an empty store and leaves the disk
+//! directory unused. The configured blob layout applies to newly created blobs.
+//!
 //! # Example
 //!
 //! ```rust

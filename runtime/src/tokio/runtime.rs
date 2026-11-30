@@ -155,6 +155,7 @@ pub struct Config {
     /// Base directory for all storage operations, created at start if missing
     /// and held for the run.
     storage_directory: PathBuf,
+    memory_storage: bool,
 
     /// Blob layouts accepted by storage.
     ///
@@ -186,6 +187,7 @@ impl Config {
             thread_stack_size: utils::thread::system_thread_stack_size(),
             catch_panics: false,
             storage_directory,
+            memory_storage: false,
             storage_blob_layouts: BlobLayout::ALL,
             network_cfg: NetworkConfig::default(),
             network_buffer_pool_cfg: None,
@@ -242,6 +244,16 @@ impl Config {
     /// See [Config]
     pub fn with_storage_directory(mut self, p: impl Into<PathBuf>) -> Self {
         self.storage_directory = p.into();
+        self
+    }
+    /// Uses fresh process-local memory for all blob storage in this run.
+    ///
+    /// Sync and reopen operate within the run. Each new runner starts empty.
+    /// The configured storage directory is never opened.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[stability(ALPHA)]
+    pub const fn with_memory_storage(mut self) -> Self {
+        self.memory_storage = true;
         self
     }
     /// See [Config]
@@ -463,27 +475,10 @@ impl crate::Runner for Runner {
             &mut runtime_registry.sub_registry("storage_buffer_pool"),
         );
 
-        // Initialize storage
         let storage = MeteredStorage::new(
-            TokioStorage::new(
-                TokioStorageConfig::new(
-                    self.cfg.storage_directory.clone(),
-                    self.cfg.storage_blob_layouts.clone(),
-                ),
-                storage_buffer_pool.clone(),
-            ),
+            backend::open(&self.cfg, storage_buffer_pool.clone()),
             &mut runtime_registry,
         );
-
-        // Under the hold, a prior run's operations have finished. Linux flushes the filesystem.
-        // Other platforms sync the storage directory here so inherited partition removals are
-        // durable, then partition directories and existing blob contents on first access.
-        if let Err(e) = crate::storage::sync(&self.cfg.storage_directory) {
-            panic!(
-                "failed to sync storage at startup ({}): {e}",
-                self.cfg.storage_directory.display()
-            );
-        }
 
         // Initialize network
         let config = TokioNetworkConfig::default()
@@ -553,7 +548,45 @@ impl crate::Runner for Runner {
     }
 }
 
-type Storage = MeteredStorage<TokioStorage>;
+fn open_disk_storage(cfg: &Config, pool: BufferPool) -> TokioStorage {
+    let storage = TokioStorage::new(
+        TokioStorageConfig::new(
+            cfg.storage_directory.clone(),
+            cfg.storage_blob_layouts.clone(),
+        ),
+        pool,
+    );
+    // Hold the directory while flushing inherited state before any application accesses it.
+    if let Err(e) = crate::storage::sync(&cfg.storage_directory) {
+        panic!(
+            "failed to sync storage at startup ({}): {e}",
+            cfg.storage_directory.display()
+        );
+    }
+    storage
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(all(any(test, feature = "test-utils"), not(any(
+        commonware_stability_BETA, commonware_stability_GAMMA, commonware_stability_DELTA,
+        commonware_stability_EPSILON, commonware_stability_RESERVED
+    ))))] {
+        #[path = "test_storage.rs"]
+        mod backend;
+    } else {
+        mod backend {
+            use super::{BufferPool, Config, TokioStorage, open_disk_storage};
+
+            pub(super) type Storage = TokioStorage;
+
+            pub(super) fn open(cfg: &Config, pool: BufferPool) -> Storage {
+                debug_assert!(!cfg.memory_storage);
+                open_disk_storage(cfg, pool)
+            }
+        }
+    }
+}
+type Storage = MeteredStorage<backend::Storage>;
 type Network = MeteredNetwork<TokioNetwork>;
 
 /// Implementation of [crate::Spawner], [crate::Clock],
@@ -1055,6 +1088,41 @@ mod tests {
         runner.join().unwrap();
         let _ = std::fs::remove_dir_all(storage_directory);
         strategy
+    }
+
+    #[test]
+    #[stability(ALPHA)]
+    fn memory_storage_reopens_within_a_run_and_starts_empty_without_touching_disk() {
+        let cfg = Config::new().with_memory_storage();
+        let directory = cfg.storage_directory().clone();
+        assert!(!directory.exists());
+        for _ in 0..2 {
+            Runner::new(cfg.clone()).start(|context| async move {
+                assert!(matches!(
+                    context.scan("memory").await,
+                    Err(Error::PartitionMissing(_))
+                ));
+                let (blob, len) = context.open("memory", b"blob").await.unwrap();
+                assert_eq!(len, 0);
+                assert!(matches!(
+                    context.open("memory", b"blob").await,
+                    Err(Error::BlobAlreadyOpen(..))
+                ));
+                blob.write_at(0, b"bytes".as_slice(), crate::WriteOptions::default())
+                    .await
+                    .unwrap();
+                blob.start_sync().await.await.unwrap();
+                drop(blob);
+                let (blob, len) = context.open("memory", b"blob").await.unwrap();
+                assert_eq!(len, 5);
+                let data = blob
+                    .read_at(0, 5, crate::ReadOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(data.coalesce(), b"bytes".as_slice());
+            });
+            assert!(!directory.exists());
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::{
     committee::Committee,
     config::NodeTuning,
     node::PARTITION_PREFIX,
+    ordering::ReverseLanes,
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
@@ -79,7 +80,8 @@ fn config(
     .with_max_hot_block_bytes(tuning.marshal_live_cache_bytes)
     .with_max_materialized_block_bytes(tuning.marshal_materialized_cache_bytes)
     .with_max_pending_acks(DELIVERY_ACK_WINDOW)
-    .with_retention(Retention::uniform(ArchiveMode::Prunable));
+    .with_retention(Retention::uniform(ArchiveMode::Prunable))
+    .with_ordering(ReverseLanes, ());
     match tuning.marshal_delivery_bytes {
         Some(bytes) => config.with_max_delivery_bytes(bytes),
         None => config,

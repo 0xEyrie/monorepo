@@ -122,6 +122,7 @@ pub(super) struct MockFetcher {
     pub(super) gates: Option<Arc<FetchGates>>,
     pub(super) history_gate: Arc<Mutex<Option<StallGate>>>,
     pub(super) header_gate: Arc<Mutex<Option<StallGate>>>,
+    pub(super) body_gate: Arc<Mutex<Option<StallGate>>>,
     pub(super) fetch_requires: Option<(BlockRef<Sha256Digest>, usize)>,
 }
 
@@ -131,6 +132,7 @@ impl MockFetcher {
         reason: FetchReason,
         reference: BlockRef<Sha256Digest>,
     ) -> Result<CustodiedBlock<Sha256, TestBody>, MockError> {
+        StallGate::stall(&self.body_gate).await?;
         self.block_reasons.lock().push(reason);
         self.block_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(calls) = &self.catalog_block_calls {

@@ -751,11 +751,11 @@ where
             return Ok(());
         }
         self.reads.materializer.clear_reader_cache();
-        let installed = request.checkpoint.clone();
         if let Err(error) = outcome(self.stores.install(request).await)? {
             reply.send_lossy(Err(error));
             return Ok(());
         }
+        let installed = self.stores.checkpoint().clone();
         self.reads.clear_caches(&self.metrics);
         self.commits
             .installed(installed.clone(), self.stores.state().lqc_index());

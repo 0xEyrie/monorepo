@@ -47,6 +47,13 @@ impl Storage {
         }
     }
 
+    /// Select the container layout for newly created memory blobs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_layout(mut self, layout: crate::BlobLayout) -> Self {
+        self.inner = self.inner.with_layout(layout);
+        self
+    }
+
     /// Compute a SHA-256 digest of all durable blob contents.
     pub fn audit(&self) -> [u8; 32] {
         self.inner.audit()
