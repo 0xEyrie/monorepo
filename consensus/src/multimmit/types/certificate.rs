@@ -488,7 +488,7 @@ impl<V: Variant, D: Digest> Lqc<V, D> {
     }
 
     /// Returns the largest encoding of an L-QC under `codec`.
-    pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
+    pub(crate) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
             LeaderBlock::<V, D>::max_encode_size(codec)?,
             Tally::<D>::max_encode_size(codec, codec.view_quorum())?,
@@ -572,6 +572,7 @@ fn validate_vqc_participants<D: Digest>(
         accounted[index] = true;
     }
     for vote in conflicting {
+        vote.ballot().validate(config)?;
         let index = usize::from(vote.signer());
         if index >= accounted.len() || accounted[index] {
             return Err(Error::Participants);

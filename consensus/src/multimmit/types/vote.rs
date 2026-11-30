@@ -848,7 +848,9 @@ mod tests {
         let round = Round::new(Epoch::new(7), View::new(1));
         let body = VoteBody::from_ballot(round, ballot.clone()).unwrap();
         let mut expected = round.encode().to_vec();
-        expected.extend_from_slice(&ballot.encode());
+        expected.extend_from_slice(&leader.encode());
+        expected.extend_from_slice(&vec![Position::new(1), Position::new(0)].encode());
+        expected.extend_from_slice(&vec![Extension::<sha256::Digest>::empty(); 2].encode());
         assert_eq!(body.encode().as_ref(), expected.as_slice());
         assert_eq!(
             VoteBody::from_ballot(Round::new(Epoch::new(7), View::zero()), ballot).unwrap_err(),

@@ -67,6 +67,7 @@ impl Generations {
 /// handles from publishing into the new one.
 #[derive(Clone)]
 pub(crate) struct Storage {
+    layout: Layout,
     partitions: Arc<Mutex<BTreeMap<String, Partition>>>,
     generations: Arc<Mutex<Generations>>,
     pool: BufferPool,
@@ -79,10 +80,17 @@ impl Storage {
 
     fn with_partitions(partitions: BTreeMap<String, Partition>, pool: BufferPool) -> Self {
         Self {
+            layout: DEFAULT_BLOB_LAYOUT,
             partitions: Arc::new(Mutex::new(partitions)),
             generations: Arc::new(Mutex::new(Generations::default())),
             pool,
         }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-utils")))]
+    pub(crate) const fn with_layout(mut self, layout: Layout) -> Self {
+        self.layout = layout;
+        self
     }
 
     /// Transfer durable contents and retire every live blob generation.
@@ -206,7 +214,7 @@ impl crate::Storage for Storage {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), crate::Error> {
-        self.open_inner(partition, name, DEFAULT_BLOB_LAYOUT, versions)
+        self.open_inner(partition, name, self.layout, versions)
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), crate::Error> {

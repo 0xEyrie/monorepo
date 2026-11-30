@@ -34,6 +34,10 @@ hash = "d1210e352c35f072b9d53d8446f8ce83e1dc3622819e42d0445542ed7a7a931a"
 n_cases = 128
 hash = "dc72ed94ba4c4f38baddb4e6a5f8c6a5c3a4566165d83f02bc7c52f7104a5d5f"
 
+["commonware_consensus::multimmit::marshal::dependencies::tests::conformance::CodecConformance<CheckpointReport<Sha256Digest>>"]
+n_cases = 128
+hash = "4888f1e52f8b011260d0edde8da0034d5ad66403d2c48b5a7200262d2201ef11"
+
 ["commonware_consensus::multimmit::marshal::storage::archive::tests::conformance::CodecConformance<Entry<Key,u64>>"]
 n_cases = 128
 hash = "1fcc771b10923421ee538474db328982a37da5e8b8f4962ac136d53d33cdc871"

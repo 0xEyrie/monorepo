@@ -8,7 +8,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Maximum number of blocks in one immutable ordering context.
 ///
-/// Larger history ranges are split into consecutive contexts of this size. The split is
+/// Default policies split larger history ranges into consecutive contexts of this size.
+/// Whole-range policies serialize oversized ranges. The bound is
 /// independent of storage, delivery, and acknowledgement batch sizes.
 pub const MAX_ORDERING_BLOCKS: usize = 1024;
 
@@ -233,6 +234,9 @@ impl<D: Digest, T> OrderingContext<D, T> {
 /// // Install on every node with config.with_ordering(LaneMajor, ()).
 /// ```
 pub trait Ordering<D: Digest, T = [u8; 0]>: Send + Sync + 'static {
+    /// Plan the entire range in one callback, using global rank if it exceeds the input limit.
+    const WHOLE_RANGE: bool = false;
+
     /// Returns a complete chain-order-preserving permutation of the context's blocks.
     fn order(&self, context: &OrderingContext<D, T>) -> Vec<BlockRef<D>>;
 }
@@ -240,22 +244,40 @@ pub trait Ordering<D: Digest, T = [u8; 0]>: Send + Sync + 'static {
 type Callback<D> =
     dyn Fn(&OrderingContext<D, Bytes>) -> Result<Vec<BlockRef<D>>, CodecError> + Send + Sync;
 
-pub(crate) type Policy<D> = Option<Arc<Callback<D>>>;
+pub(crate) struct ConfiguredPolicy<D: Digest> {
+    callback: Box<Callback<D>>,
+    pub(crate) whole_range: bool,
+}
 
-pub(crate) fn policy<D, P, T>(ordering: P, codec: T::Cfg) -> Arc<Callback<D>>
+impl<D: Digest> ConfiguredPolicy<D> {
+    pub(crate) fn order(
+        &self,
+        context: &OrderingContext<D, Bytes>,
+    ) -> Result<Vec<BlockRef<D>>, CodecError> {
+        (self.callback)(context)
+    }
+}
+
+pub(crate) type Policy<D> = Option<Arc<ConfiguredPolicy<D>>>;
+
+pub(crate) fn policy<D, P, T>(ordering: P, codec: T::Cfg) -> Arc<ConfiguredPolicy<D>>
 where
     D: Digest,
     P: Ordering<D, T>,
     T: Codec + 'static,
     T::Cfg: Send + Sync + 'static,
 {
-    Arc::new(move |context| {
+    let callback = Box::new(move |context: &OrderingContext<D, Bytes>| {
         let extension = context
             .proposal_extension()
             .map(|bytes| Option::<T>::decode_cfg(bytes.clone(), &codec))
             .transpose()?
             .flatten();
         Ok(ordering.order(&context.with_proposal_extension(extension)))
+    });
+    Arc::new(ConfiguredPolicy {
+        callback,
+        whole_range: P::WHOLE_RANGE,
     })
 }
 

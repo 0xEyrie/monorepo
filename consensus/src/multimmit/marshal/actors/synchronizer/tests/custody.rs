@@ -386,11 +386,12 @@ fn filled_window(
     blocks: &[Arc<TestBlock>],
     batch: usize,
     max_fetch: usize,
+    require_bodies: bool,
 ) -> CustodyWindow<Sha256, TestBody> {
     let mut window = CustodyWindow::new(
         epoch,
         WindowBounds {
-            require_bodies: false,
+            require_bodies,
             capacity: blocks.len(),
             batch,
             max_fetch,
@@ -464,12 +465,12 @@ fn custody_window_releases_only_its_resolved_prefix() {
     deterministic::Runner::default().start(|_| async move {
         let epoch = Epoch::new(3);
         let blocks = chain(epoch, base(0, 0), 3);
-        let mut window = filled_window(epoch, &blocks, 2, 2);
+        let mut window = filled_window(epoch, &blocks, 2, 2, false);
         let held = [Arc::clone(&blocks[0]), Arc::clone(&blocks[2])];
 
         let mut pages = Vec::new();
         window
-            .schedule_lookups(|references| {
+            .schedule_pages(|references| {
                 pages.push(references.len());
                 futures::future::ready(Ok(held_custody(&held, &references)))
             })
@@ -510,14 +511,17 @@ fn custody_window_releases_only_its_resolved_prefix() {
     });
 }
 
-#[test]
-fn custody_window_refetches_the_rest_of_a_short_run() {
+#[rstest]
+#[case::missing_custody(false)]
+#[case::body_required(true)]
+fn custody_window_refetches_the_rest_of_a_short_run(#[case] require_bodies: bool) {
     deterministic::Runner::default().start(|_| async move {
         let epoch = Epoch::new(3);
         let blocks = chain(epoch, base(0, 0), 3);
-        let mut window = filled_window(epoch, &blocks, 3, 3);
+        let mut window = filled_window(epoch, &blocks, 3, 3, require_bodies);
         window
-            .schedule_lookups(|references| {
+            .schedule_pages(|references| {
+                assert!(!require_bodies, "body input requested a metadata lookup");
                 futures::future::ready(Ok(held_custody(&[], &references)))
             })
             .unwrap();
@@ -556,9 +560,9 @@ fn custody_window_rejects_a_lookup_of_the_wrong_cardinality() {
     deterministic::Runner::default().start(|_| async move {
         let epoch = Epoch::new(3);
         let blocks = chain(epoch, base(0, 0), 2);
-        let mut window = filled_window(epoch, &blocks, 2, 2);
+        let mut window = filled_window(epoch, &blocks, 2, 2, false);
         window
-            .schedule_lookups(|references| {
+            .schedule_pages(|references| {
                 futures::future::ready(Ok(held_custody(&blocks, &references[..1])))
             })
             .unwrap();

@@ -14,7 +14,7 @@ use crate::{
         marshal::{
             actors::metrics::FetchReason,
             protocol::{
-                order::{FinalSweep, HistoryState, Slot, SlotStream},
+                order::{FinalSweep, GlobalSlots, HistoryState, Slot, SlotStream},
                 paths::Branch,
             },
             storage::{
@@ -23,7 +23,7 @@ use crate::{
             },
             types::LqcVerifier,
         },
-        types::{BlockRef, Body},
+        types::{BlockRef, Body, TipRecord},
     },
     types::View,
 };
@@ -355,10 +355,14 @@ where
         let emitted = self.state.emitted().to_vec();
         let base = self.state.ordered().to_vec();
         let mut stream = SlotStream::new(&base, link.record.tips(), link.record.proposed())?;
+        let serial = self.serial_range(&link.record)?;
+        if serial && !GlobalSlots::preserves_prefix(&base, link.record.tips(), &emitted) {
+            return Err(Error::Invalid("ordering policy changed a published prefix"));
+        }
         let (start, common) = if self.ordering.is_some() {
             // The common-frontier walk clears scratch storage, so complete it before staging.
             let common = self.common_frontiers(link.record.tips(), &emitted).await?;
-            (&base, Some(common))
+            (if serial { &emitted } else { &base }, Some(common))
         } else {
             (&emitted, None)
         };
@@ -370,16 +374,44 @@ where
             &link.record,
             common.as_deref().unwrap_or(&plan.common),
         )?;
-        self.drive(
-            link.commitment,
-            link.record.proposal_extension(),
-            &mut stream,
-            &emitted,
-            &plan.forward,
-            batch,
-        )
-        .await?;
+        if serial {
+            let mut global = GlobalSlots::new(&base, link.record.tips())?;
+            self.drive(
+                link.commitment,
+                Some(link.record.as_ref()),
+                &mut global,
+                &emitted,
+                &plan.forward,
+                batch,
+            )
+            .await?;
+        } else {
+            self.drive(
+                link.commitment,
+                Some(link.record.as_ref()),
+                &mut stream,
+                &emitted,
+                &plan.forward,
+                batch,
+            )
+            .await?;
+        }
         self.record_opening(link, batch).await
+    }
+
+    /// Returns whether this complete history range uses the common oversized serial baseline.
+    pub(super) fn serial_range(&self, record: &TipRecord<H::Digest>) -> Result<bool, Error> {
+        if !self
+            .ordering
+            .as_ref()
+            .is_some_and(|policy| policy.whole_range)
+        {
+            return Ok(false);
+        }
+        Ok(
+            SlotStream::count(self.state.ordered(), record.tips(), record.proposed())?
+                > crate::multimmit::marshal::ordering::MAX_ORDERING_BLOCKS as u64,
+        )
     }
 
     /// Opens a run of tip-history records with one ancestry walk and one custody window, or one

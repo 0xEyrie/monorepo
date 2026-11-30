@@ -112,6 +112,7 @@
 //! - [`docs::properties`]: deviations from the specification, each property with its owner and
 //!   evidence, and the mapping from the paper to the code.
 //! - [`marshal`]: ordering, block custody, and delivery.
+//! - [`docs::lane_reports`]: incremental body reports and dependency ordering.
 //! - [`scheme`]: the aggregate and threshold signatures behind votes and certificates.
 
 pub mod config;
@@ -126,6 +127,9 @@ pub use types::{Artifact, ArtifactId, FinalityFact, FinalityId, PoolSummary, Vie
 
 /// Design documents.
 pub mod docs {
+    pub mod lane_reports {
+        #![doc = include_str!("docs/LANE_REPORTS.md")]
+    }
     pub mod state_machine {
         #![doc = include_str!("docs/STATE_MACHINE.md")]
     }

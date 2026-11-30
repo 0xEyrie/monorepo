@@ -20,7 +20,7 @@ use crate::{
             },
             types::{CustodyValues, LqcVerifier},
         },
-        types::{BlockRef, Body, TransactionBlock},
+        types::{BlockRef, Body, TipRecord, TransactionBlock},
     },
     types::Epoch,
 };
@@ -116,10 +116,11 @@ pub(super) struct WindowBounds {
 
 /// A window of planned outputs whose custody is resolved out of order but emitted in order.
 ///
-/// Outputs enter in ordering-stream order. Unscheduled outputs are looked up in the catalog in
-/// pages of up to `batch` outputs, at most [`CUSTODY_LOOKUP_CONCURRENCY`] lookups at once. Outputs
-/// the catalog misses form consecutive per-chain runs of at most `max_fetch` blocks, fetched from
-/// peers at most `max_fetches` at once. Only the contiguous resolved prefix leaves the window.
+/// Outputs enter in ordering-stream order in pages of up to `batch` outputs. Pages that need
+/// only custody are looked up in the catalog, at most [`CUSTODY_LOOKUP_CONCURRENCY`] lookups at
+/// once. Outputs that require bodies or lack local custody form consecutive per-chain runs of
+/// at most `max_fetch` blocks, fetched at most `max_fetches` runs at once. Only the contiguous
+/// resolved prefix leaves the window.
 pub(super) struct CustodyWindow<H: Hasher, B: Body<H>> {
     staged: VecDeque<StagedOutput<H, B>>,
     lookups: Pool<'static, CustodyLookup<H::Digest>>,
@@ -187,9 +188,9 @@ impl<H: Hasher, B: Body<H>> CustodyWindow<H, B> {
         self.finished = true;
     }
 
-    /// Starts catalog lookups for unscheduled outputs: full batches, or the remainder once the
-    /// stream is exhausted.
-    pub(super) fn schedule_lookups<L, Fut>(&mut self, mut lookup: L) -> Result<(), Error>
+    /// Schedules full pages, or the last partial page once the stream is exhausted. A fetch
+    /// returns the body together with exact durable custody, so body inputs can go straight to it.
+    pub(super) fn schedule_pages<L, Fut>(&mut self, mut lookup: L) -> Result<(), Error>
     where
         L: FnMut(Vec<BlockRef<H::Digest>>) -> Fut,
         Fut: Future<Output = Result<CustodyValues<H::Digest>, Error>> + Send + 'static,
@@ -199,15 +200,19 @@ impl<H: Hasher, B: Body<H>> CustodyWindow<H, B> {
         {
             let count = self.unscheduled.min(self.bounds.batch);
             let start = self.next_sequence - self.unscheduled;
-            let references = self.references(start, count)?;
-            let lookup = lookup(references);
-            self.lookups.push(async move {
-                CustodyLookup {
-                    start,
-                    count,
-                    result: lookup.await,
-                }
-            });
+            if self.bounds.require_bodies {
+                self.resolve_page(start, (0..count).map(|_| None))?;
+            } else {
+                let references = self.references(start, count)?;
+                let lookup = lookup(references);
+                self.lookups.push(async move {
+                    CustodyLookup {
+                        start,
+                        count,
+                        result: lookup.await,
+                    }
+                });
+            }
             self.unscheduled -= count;
         }
         Ok(())
@@ -305,14 +310,24 @@ impl<H: Hasher, B: Body<H>> CustodyWindow<H, B> {
         if custody.len() != count {
             return Err(Error::Invalid("catalog block batch cardinality mismatch"));
         }
+        self.resolve_page(start, custody.into_iter())
+    }
+
+    /// Releases locally resolved outputs and queues fetch runs for the remaining references.
+    fn resolve_page(
+        &mut self,
+        start: usize,
+        custody: impl ExactSizeIterator<Item = Option<CustodyRef<H::Digest>>>,
+    ) -> Result<usize, Error> {
         let epoch = self.epoch;
         let max_fetch = self.bounds.max_fetch;
+        let count = custody.len();
         let mut runs = BTreeMap::<_, MissingRun<H::Digest>>::new();
         let mut local = 0usize;
-        for (offset, custody) in custody.into_iter().enumerate() {
+        for (offset, custody) in custody.enumerate() {
             let sequence = start.checked_add(offset).ok_or(Error::OutputExhausted)?;
             let reference = self.output_mut(sequence)?.reference;
-            if let Some(custody) = custody.filter(|_| !self.bounds.require_bodies) {
+            if let Some(custody) = custody {
                 if let Some(run) = runs.remove(&reference.chain()) {
                     self.missing.push_back(run);
                 }
@@ -457,7 +472,7 @@ where
     pub(super) async fn drive<J>(
         &mut self,
         history: H::Digest,
-        extension: Option<&bytes::Bytes>,
+        record: Option<&TipRecord<H::Digest>>,
         stream: &mut J,
         emitted: &[BlockRef<H::Digest>],
         forward: &[Option<Branch<H::Digest>>],
@@ -466,7 +481,12 @@ where
     where
         J: Iterator<Item = Slot<H::Digest>>,
     {
-        let policy = self.ordering.clone();
+        let serial = record
+            .map(|record| self.serial_range(record))
+            .transpose()?
+            .unwrap_or(false);
+        let policy = if serial { None } else { self.ordering.clone() };
+        let extension = record.and_then(TipRecord::proposal_extension);
         let mut cursor = policy
             .as_ref()
             .map(|_| self.state.ordered().to_vec())
@@ -502,7 +522,7 @@ where
                     context
                 };
                 let context = context.with_proposal_extension(extension.cloned());
-                let ordered = policy(&context)?;
+                let ordered = policy.order(&context)?;
                 ordering::validate(&context, &ordered)?;
                 let mut planned = VecDeque::with_capacity(ordered.len());
                 let mut new_output_seen = false;
@@ -676,7 +696,7 @@ where
     }
 
     fn schedule_custody(&self, window: &mut CustodyWindow<H, B>) -> Result<(), Error> {
-        window.schedule_lookups(|references| {
+        window.schedule_pages(|references| {
             let lookup = self.catalog.wait_for_custody(references);
             async move { lookup.await.map_err(Error::from) }
         })?;

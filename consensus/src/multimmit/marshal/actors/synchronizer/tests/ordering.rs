@@ -102,6 +102,7 @@ fn body_data_is_frozen_for_all_inputs_before_ordering(
         )
         .await;
         assert_eq!(actor.catalog.outputs, expected[published..]);
+        assert_eq!(actor.catalog.block_calls.load(Ordering::Relaxed), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(actor.fetcher.block_calls.load(Ordering::Relaxed), 3);
     });
@@ -213,6 +214,7 @@ fn no_ordering_data_does_not_fetch_bodies_already_in_custody() {
         )
         .await;
         assert_eq!(actor.catalog.outputs, vec![reference]);
+        assert_eq!(actor.catalog.block_calls.load(Ordering::Relaxed), 1);
         assert_eq!(actor.fetcher.block_calls.load(Ordering::Relaxed), 0);
     });
 }
@@ -642,6 +644,105 @@ fn ordering_contexts_are_bounded_independently_of_storage_batches(
                 .batches
                 .iter()
                 .all(|count| *count <= batch_size)
+        );
+    });
+}
+
+struct WholeRangeRank(Arc<AtomicUsize>);
+
+impl FinalOrdering<Sha256Digest> for WholeRangeRank {
+    const WHOLE_RANGE: bool = true;
+
+    fn order(&self, context: &OrderingContext<Sha256Digest>) -> Vec<BlockRef<Sha256Digest>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let mut blocks = context
+            .prefixes()
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        blocks.sort_by_key(|reference| (reference.height(), reference.chain(), reference.digest()));
+        blocks
+    }
+}
+
+#[rstest]
+#[case::fresh(17, 0, false, 513, 513, 0)]
+#[case::partial_replay(31, 512, false, 513, 513, 0)]
+#[case::one_unpublished_block(17, 1_025, false, 513, 513, 0)]
+#[case::changed_published_prefix(17, 0, true, 513, 513, 0)]
+#[case::exact_cap(17, 0, false, 512, 512, 1)]
+#[case::below_cap(31, 0, false, 511, 512, 1)]
+fn whole_range_planning_cap_preserves_one_global_order(
+    #[case] batch_size: usize,
+    #[case] published: usize,
+    #[case] invalid_prefix: bool,
+    #[case] left_count: usize,
+    #[case] right_count: usize,
+    #[case] expected_calls: usize,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = committee(760, 2, PathLimits::new(2, 1).unwrap());
+        let epoch = committee.config.epoch();
+        let bases = vec![base(0, 1_000), base(1, 0)];
+        let blocks = vec![
+            chain(epoch, bases[0], left_count),
+            chain(epoch, bases[1], right_count),
+        ];
+        let parent = digest(b"whole range history", 0);
+        let record = Arc::new(
+            TipRecord::new(
+                parent,
+                vec![tip(&blocks[0]), tip(&blocks[1])],
+                vec![Height::new(1_000 + left_count as u64), Height::zero()],
+            )
+            .unwrap(),
+        );
+        let expected = blocks[1]
+            .iter()
+            .chain(&blocks[0])
+            .map(|block| block.reference())
+            .collect::<Vec<_>>();
+        let mut emitted = bases.clone();
+        for reference in &expected[..published] {
+            emitted[reference.chain().index()] = *reference;
+        }
+        if invalid_prefix {
+            emitted[0] = blocks[0][0].reference();
+        }
+        let mut actor = actor(
+            &context,
+            checkpoint(epoch, parent, bases, emitted),
+            blocks,
+            committee.codec(),
+            batch_size,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        actor.ordering = Some(crate::multimmit::marshal::ordering::policy(
+            WholeRangeRank(Arc::clone(&calls)),
+            (),
+        ));
+        let commitment = record.commitment::<Sha256>();
+        if invalid_prefix {
+            let mut batch = PublicationBatch::new(actor.bounds.max_commit_outputs, 1);
+            assert!(matches!(
+                actor
+                    .open(HistoryLink { commitment, record }, &mut batch)
+                    .await,
+                Err(Error::Invalid("ordering policy changed a published prefix"))
+            ));
+            assert!(actor.catalog.outputs.is_empty());
+            assert!(batch.outputs.is_empty());
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            return;
+        }
+        commit_opening(&mut actor, HistoryLink { commitment, record }).await;
+        assert_eq!(actor.catalog.outputs, expected[published..]);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            expected_calls,
+            "whole range must be planned once within the cap and serialized above it"
         );
     });
 }

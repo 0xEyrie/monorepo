@@ -1,6 +1,10 @@
 //! Authenticated safe-tip history.
 
-use super::{BlockRef, CodecConfig, EpochGenesis, Error, LeaderBlock, ensure_canonical_chains};
+use super::{
+    BlockRef, CodecConfig, EpochGenesis, Error, LeaderBlock,
+    bounds::{MAX_U64_VARINT_SIZE, checked_sum, encoded_index_sum, encoded_vec},
+    ensure_canonical_chains,
+};
 use crate::types::Height;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
@@ -115,6 +119,23 @@ impl<D: Digest> TipRecord<D> {
             tips.as_ref(),
             proposed.as_ref(),
             extension.as_ref(),
+        ])
+    }
+
+    /// Returns the maximum encoded history opening under the epoch's bounds.
+    pub(crate) fn max_encode_size(config: CodecConfig) -> Option<usize> {
+        let chains = config.chains();
+        let extension = if config.proposal_extension_bound() == 0 {
+            1
+        } else {
+            1usize.checked_add(encoded_vec(config.proposal_extension_bound(), 1)?)?
+        };
+        checked_sum(&[
+            D::SIZE,
+            encoded_vec(chains, MAX_U64_VARINT_SIZE.checked_add(D::SIZE)?)?,
+            encoded_index_sum(chains)?,
+            encoded_vec(chains, MAX_U64_VARINT_SIZE)?,
+            extension,
         ])
     }
 }

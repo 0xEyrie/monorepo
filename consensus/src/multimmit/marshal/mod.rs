@@ -46,6 +46,10 @@
 //! [`NoOrderingData`] preserves the ordinary path without adding body reads. This mechanism
 //! adds no report collection after finality and does not change native context boundaries.
 //!
+//! [`SccOrdering`] builds an [`ExecutionPlan`] from producer-body data and hard lane order.
+//! It plans each complete history range before delivery batching. Oversized ranges use the
+//! common streaming serial order. Marshal publishes the canonical order of the component DAG.
+//!
 //! # Actors
 //!
 //! ```text
@@ -92,6 +96,7 @@
 mod actors;
 mod bodies;
 mod config;
+pub mod dependencies;
 mod mailbox;
 mod open;
 pub mod ordering;
@@ -109,6 +114,10 @@ pub use crate::multimmit::actors::util::Completion;
 pub use actors::backfill::{BackfillBridge, BackfillSubscriber};
 pub use config::{
     ArchiveConfig, ArchiveMode, Capacities, Config, ConfigError, Limits, Retention, Start,
+};
+pub use dependencies::{
+    CheckpointReport, ExecutionComponent, ExecutionPlan, MAX_CHECKPOINTS, MAX_DEPENDENCY_EDGES,
+    SccOrdering, checkpoint_codec,
 };
 pub use mailbox::Mailbox;
 pub use open::OpenError;

@@ -4,8 +4,8 @@
 //! [`Capacities`] of queues and batches, the byte [`Limits`], the [`Retention`] of each finalized
 //! artifact family ([`ArchiveMode`]), the protocol and body codec bounds, and the shared
 //! [`ArchiveConfig`]. [`open`](fn@super::open) validates it before touching storage, rejecting
-//! inconsistent capacities, a response bound that cannot carry one maximum-size block, or a
-//! malformed startup floor with a [`ConfigError`]. Reopening a namespace under a different
+//! inconsistent capacities, a response bound that cannot carry one maximum block, history opening,
+//! or L-QC, or a malformed startup floor with a [`ConfigError`]. Reopening a namespace under a different
 //! retention also fails in `open`.
 
 use super::{
@@ -17,7 +17,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         storage::valid_partition_prefix,
-        types::{CodecConfig, EpochGenesis, Frontier},
+        types::{CodecConfig, EpochGenesis, Frontier, Lqc, TipRecord},
     },
     types::Epoch,
 };
@@ -271,7 +271,8 @@ pub struct Limits {
     pub max_block_bytes: NonZeroUsize,
     /// Most encoded bytes in one resolved artifact or peer response.
     ///
-    /// Must hold one maximum block plus its response framing. Larger values let finalized
+    /// Must hold a maximum block or history opening with vector framing, and a raw maximum L-QC.
+    /// Larger values let finalized
     /// backfill fetch several consecutive blocks in one response.
     pub resolver_max_value_bytes: NonZeroUsize,
     /// Target encoded bytes of the producer blocks in one catalog commit, and in one promotion
@@ -413,8 +414,9 @@ impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
     /// Sizes every bound that follows from the largest encoded producer block.
     ///
     /// Sets [`Limits::max_block_bytes`], lets one resolver response carry 16 such blocks (see
-    /// [`Limits::sized_resolver_max_value_bytes`]) and backfill hold 128 responses at once, and
-    /// sizes each pending-block segment near 128 MiB with an admission cut no larger than one
+    /// [`Limits::sized_resolver_max_value_bytes`]) or one maximum history opening or L-QC, lets
+    /// backfill hold 128 responses at once, and sizes each pending-block segment near 128 MiB
+    /// with an admission cut no larger than one
     /// segment or the default cut. A sized bound that no longer has its default value keeps it, so
     /// this composes with the other setters in any order.
     pub fn with_max_block_bytes(mut self, max_block_bytes: NonZeroUsize) -> Self {
@@ -422,8 +424,9 @@ impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
         let capacities = Capacities::default();
         self.limits.max_block_bytes = max_block_bytes;
         if self.limits.resolver_max_value_bytes == limits.resolver_max_value_bytes {
+            let proof_bytes = self.proof_response_bytes().unwrap_or(NonZeroUsize::MAX);
             self.limits.resolver_max_value_bytes =
-                Limits::sized_resolver_max_value_bytes(max_block_bytes);
+                Limits::sized_resolver_max_value_bytes(max_block_bytes).max(proof_bytes);
         }
         if self.limits.max_backfill_bytes == limits.max_backfill_bytes {
             self.limits.max_backfill_bytes = self
@@ -565,6 +568,14 @@ impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
         self.codec_config.chains()
     }
 
+    /// A history response is a vector; an L-QC response contains one unframed certificate.
+    fn proof_response_bytes(&self) -> Option<NonZeroUsize> {
+        let history = TipRecord::<B::Digest>::max_encode_size(self.codec_config)?
+            .checked_add(1usize.encode_size())?;
+        let lqc = Lqc::<V, B::Digest>::max_encode_size(self.codec_config)?;
+        NonZeroUsize::new(history.max(lqc))
+    }
+
     /// Validates relationships not captured by field types.
     ///
     /// This performs structural validation only. In particular, it does not authenticate a
@@ -588,6 +599,12 @@ impl<T: Translator, V: Variant, B: Codec + Digestible> Config<T, V, B> {
             .get()
             .checked_add(1usize.encode_size())
             .is_none_or(|minimum| minimum > limits.resolver_max_value_bytes.get())
+        {
+            return Err(ConfigError::ResolverResponseCapacity);
+        }
+        if self
+            .proof_response_bytes()
+            .is_none_or(|minimum| minimum > limits.resolver_max_value_bytes)
         {
             return Err(ConfigError::ResolverResponseCapacity);
         }
@@ -695,8 +712,8 @@ pub enum ConfigError {
     /// Backfill could exhaust the resolver's pending-request registry by itself.
     #[error("backfill concurrency exceeds resolver mailbox capacity")]
     BackfillConcurrency,
-    /// One maximum block and its vector framing must fit in a resolver response.
-    #[error("resolver response capacity cannot hold one maximum block and its framing")]
+    /// One maximum block, history opening, or L-QC must fit in a resolver response.
+    #[error("resolver response capacity cannot hold one maximum block, history opening, or L-QC")]
     ResolverResponseCapacity,
     /// One maximum admission cut must fit within one pending storage segment.
     #[error("admission cut capacity exceeds pending segment items")]
@@ -872,6 +889,22 @@ mod tests {
             );
             invalid.limits.resolver_max_value_bytes = NZUsize!(1025);
             assert!(invalid.validate().is_ok());
+            invalid.codec_config = invalid.codec_config.with_proposal_extension_bound(1_024);
+            assert_eq!(
+                invalid.validate(),
+                Err(ConfigError::ResolverResponseCapacity)
+            );
+            let proof_bytes =
+                TipRecord::<Sha256Digest>::max_encode_size(invalid.codec_config).unwrap() + 1;
+            let proof_bytes = proof_bytes
+                .max(Lqc::<MinPk, Sha256Digest>::max_encode_size(invalid.codec_config).unwrap());
+            invalid.limits.resolver_max_value_bytes = NonZeroUsize::new(proof_bytes - 1).unwrap();
+            assert_eq!(
+                invalid.validate(),
+                Err(ConfigError::ResolverResponseCapacity)
+            );
+            invalid.limits.resolver_max_value_bytes = NonZeroUsize::new(proof_bytes).unwrap();
+            assert!(invalid.validate().is_ok());
             let mut invalid = config(&context, Epoch::new(7), 2);
             invalid.capacities.admission_cut_capacity = NZUsize!(2048);
             invalid.capacities.pending_segment_items = NZU64!(1024);
@@ -889,12 +922,18 @@ mod tests {
                 let max_block_bytes = NonZeroUsize::new(max_block_bytes).unwrap();
                 let config =
                     config(&context, Epoch::new(3), 2).with_max_block_bytes(max_block_bytes);
-                let resolver = Limits::sized_resolver_max_value_bytes(max_block_bytes);
+                let proof_bytes = TipRecord::<Sha256Digest>::max_encode_size(config.codec_config)
+                    .unwrap()
+                    .checked_add(1)
+                    .unwrap()
+                    .max(Lqc::<MinPk, Sha256Digest>::max_encode_size(config.codec_config).unwrap());
+                let resolver = Limits::sized_resolver_max_value_bytes(max_block_bytes)
+                    .max(NonZeroUsize::new(proof_bytes).unwrap());
                 assert_eq!(config.limits.max_block_bytes, max_block_bytes);
                 assert_eq!(config.limits.resolver_max_value_bytes, resolver);
                 assert_eq!(
                     resolver.get(),
-                    max_block_bytes.get() * SIZED_RESPONSE_BLOCKS + 1
+                    (max_block_bytes.get() * SIZED_RESPONSE_BLOCKS + 1).max(proof_bytes)
                 );
                 assert_eq!(
                     config.limits.max_backfill_bytes.get(),

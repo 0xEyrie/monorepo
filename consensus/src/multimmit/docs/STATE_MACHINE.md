@@ -472,6 +472,8 @@ remain the disabled default. TipRecord encoding and commitments include an optio
 These ALPHA wire/storage changes require a fresh deployment namespace and storage. The type,
 codec bounds and extension rules are epoch protocol settings.
 
+Applications may include incremental execution reports in producer bodies. Marshal projects the authenticated bodies at finality to form the dependency graph. See [Lane body reports](LANE_REPORTS.md).
+
 Leaders follow the deterministic `LeaderSchedule`. Randomized election is not supported: an
 unpredictable election needs a unique per-view value, and the ordinary exit path produces none. A
 V-QC is an aggregate of ordinary signatures, which is not unique and can be ground by its assembler;
